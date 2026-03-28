@@ -98,7 +98,7 @@ impl JsonTree {
         let root_id = 0;
         let root = JsonNode::new(root_id, None, root_value, 0, None);
         nodes.insert(root_id, root);
-        
+
         let mut tree = Self {
             nodes,
             root_id,
@@ -107,7 +107,7 @@ impl JsonTree {
             next_id: 1,
             modified: false,
         };
-        
+
         // Build initial children
         tree.rebuild_children(root_id);
         tree.rebuild_visible();

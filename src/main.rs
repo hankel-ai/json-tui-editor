@@ -16,17 +16,19 @@ use serde_json::Value;
 use std::io::{self, stdout};
 use std::path::PathBuf;
 
-mod json_tree;
+pub mod json_tree;
 mod ui;
 
 use json_tree::JsonTree;
-use ui::{draw_edit_dialog, draw_main_ui, draw_save_dialog};
+use ui::{draw_browse_dialog, draw_edit_dialog, draw_main_ui, draw_save_as_dialog, draw_save_dialog};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppMode {
     Normal,
     Editing,
     SaveDialog,
+    SaveAsDialog,
+    BrowseDialog,
     ErrorDialog(String),
 }
 
@@ -39,6 +41,11 @@ pub struct App {
     pub file_path: Option<PathBuf>,
     pub scroll_offset: usize,
     pub error_message: Option<String>,
+    pub save_as_buffer: String,
+    pub save_as_cursor: usize,
+    pub browse_buffer: String,
+    pub browse_cursor: usize,
+    pub exit_after_save_as: bool,
 }
 
 impl App {
@@ -52,6 +59,11 @@ impl App {
             file_path,
             scroll_offset: 0,
             error_message: None,
+            save_as_buffer: String::new(),
+            save_as_cursor: 0,
+            browse_buffer: String::new(),
+            browse_cursor: 0,
+            exit_after_save_as: false,
         }
     }
 
@@ -75,6 +87,14 @@ impl App {
                                 return Ok(());
                             }
                         }
+                AppMode::SaveAsDialog => {
+                    if self.handle_save_as_key(key).unwrap_or(false) {
+                        return Ok(());
+                    }
+                }
+                AppMode::BrowseDialog => {
+                    self.handle_browse_key(key);
+                }
                         AppMode::ErrorDialog(_) => {
                             self.mode = AppMode::Normal;
                             self.error_message = None;
@@ -108,6 +128,13 @@ impl App {
             KeyCode::Char('s') => {
                 if key.modifiers.contains(event::KeyModifiers::CONTROL) {
                     self.save_file()?;
+                } else if key.modifiers.contains(event::KeyModifiers::ALT) {
+                    self.start_save_as();
+                }
+            }
+            KeyCode::Char('o') => {
+                if key.modifiers.contains(event::KeyModifiers::CONTROL) {
+                    self.start_browse()?;
                 }
             }
             KeyCode::Char('n') => self.tree.expand_all(),
@@ -168,6 +195,11 @@ impl App {
                     return Ok(false);
                 }
                 return Ok(true);
+            }
+            KeyCode::Char('a') => {
+                // Switch to Save As dialog, but set flag to exit after save
+                self.start_save_as_with_exit();
+                return Ok(false);
             }
             KeyCode::Char('n') | KeyCode::Esc => return Ok(true),
             _ => {}
@@ -237,27 +269,203 @@ impl App {
                 return Err(anyhow::anyhow!("No file path specified"));
             }
         };
-        
-        // Validate JSON before saving
+
+        // Validate and serialize JSON
         let json_value = self.tree.to_json();
         let json_string = serde_json::to_string_pretty(&json_value)?;
-        
-        // Double-check it's valid
+
+        // Validate the serialized output is valid JSON
         serde_json::from_str::<Value>(&json_string)
             .map_err(|e| anyhow::anyhow!("JSON validation failed: {}", e))?;
-        
+
         std::fs::write(&path, json_string)?;
         self.tree.mark_saved();
-        
+
         Ok(())
+    }
+    
+    fn save_as_file(&mut self) -> Result<()> {
+        let path = PathBuf::from(&self.save_as_buffer);
+
+        // Validate and serialize JSON
+        let json_value = self.tree.to_json();
+        let json_string = serde_json::to_string_pretty(&json_value)?;
+
+        // Validate the serialized output is valid JSON
+        serde_json::from_str::<Value>(&json_string)
+            .map_err(|e| anyhow::anyhow!("JSON validation failed: {}", e))?;
+
+        std::fs::write(&path, &json_string)?;
+        self.file_path = Some(path);
+        self.tree.mark_saved();
+        self.save_as_buffer.clear();
+        self.save_as_cursor = 0;
+
+        Ok(())
+    }
+    
+    fn start_save_as(&mut self) {
+        self.save_as_buffer = self.file_path.as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| String::from("new_file.json"));
+        self.save_as_cursor = self.save_as_buffer.len();
+        self.mode = AppMode::SaveAsDialog;
+        self.exit_after_save_as = false;
+    }
+
+    fn start_save_as_with_exit(&mut self) {
+        self.save_as_buffer = self.file_path.as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| String::from("new_file.json"));
+        self.save_as_cursor = self.save_as_buffer.len();
+        self.mode = AppMode::SaveAsDialog;
+        self.exit_after_save_as = true;
+    }
+    
+    fn start_browse(&mut self) -> Result<()> {
+        #[cfg(target_os = "windows")]
+        {
+            use native_dialog::FileDialog;
+            let path = FileDialog::new()
+                .set_location("~/")
+                .add_filter("JSON Files", &["json"])
+                .show_open_single_file()?;
+
+            if let Some(path) = path {
+                self.load_file(&path)?;
+            }
+        }
+        
+    #[cfg(not(target_os = "windows"))]
+    {
+        // On Linux/WSL, use a text input dialog
+        self.browse_buffer = String::from("");
+        self.browse_cursor = 0;
+        self.mode = AppMode::BrowseDialog;
+    }
+    Ok(())
+    }
+
+    fn load_file(&mut self, path: &std::path::Path) -> Result<()> {
+        let content = std::fs::read_to_string(path)?;
+        let value: Value = serde_json::from_str(&content)?;
+        
+        self.file_path = Some(path.to_path_buf());
+        self.tree = JsonTree::new(value);
+        self.mode = AppMode::Normal;
+        Ok(())
+    }
+    
+    fn handle_browse_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = AppMode::Normal;
+                self.browse_buffer.clear();
+                self.browse_cursor = 0;
+            }
+            KeyCode::Enter => {
+                if !self.browse_buffer.is_empty() {
+                    let path = PathBuf::from(&self.browse_buffer);
+                    if let Err(e) = self.load_file(&path) {
+                        self.mode = AppMode::ErrorDialog(format!("Failed to load file: {}", e));
+                    }
+                }
+            }
+            KeyCode::Char(c) => {
+                self.browse_buffer.insert(self.browse_cursor, c);
+                self.browse_cursor += 1;
+            }
+            KeyCode::Backspace => {
+                if self.browse_cursor > 0 {
+                    self.browse_cursor -= 1;
+                    self.browse_buffer.remove(self.browse_cursor);
+                }
+            }
+            KeyCode::Delete => {
+                if self.browse_cursor < self.browse_buffer.len() {
+                    self.browse_buffer.remove(self.browse_cursor);
+                }
+            }
+            KeyCode::Left => {
+                if self.browse_cursor > 0 {
+                    self.browse_cursor -= 1;
+                }
+            }
+            KeyCode::Right => {
+                if self.browse_cursor < self.browse_buffer.len() {
+                    self.browse_cursor += 1;
+                }
+            }
+            KeyCode::Home => self.browse_cursor = 0,
+            KeyCode::End => self.browse_cursor = self.browse_buffer.len(),
+            _ => {}
+        }
+    }
+
+    fn handle_save_as_key(&mut self, key: KeyEvent) -> Result<bool> {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = AppMode::Normal;
+                self.save_as_buffer.clear();
+                self.save_as_cursor = 0;
+                self.exit_after_save_as = false;
+                return Ok(false);
+            }
+            KeyCode::Enter => {
+                if let Err(e) = self.save_as_file() {
+                    self.mode = AppMode::ErrorDialog(format!("Save As failed: {}", e));
+                    return Ok(false);
+                } else {
+                    // Check if we should exit after Save As
+                    if self.exit_after_save_as {
+                        self.exit_after_save_as = false;
+                        return Ok(true); // Exit application
+                    } else {
+                        self.mode = AppMode::Normal;
+                        return Ok(false);
+                    }
+                }
+            }
+            KeyCode::Char(c) => {
+                self.save_as_buffer.insert(self.save_as_cursor, c);
+                self.save_as_cursor += 1;
+            }
+            KeyCode::Backspace => {
+                if self.save_as_cursor > 0 {
+                    self.save_as_cursor -= 1;
+                    self.save_as_buffer.remove(self.save_as_cursor);
+                }
+            }
+            KeyCode::Delete => {
+                if self.save_as_cursor < self.save_as_buffer.len() {
+                    self.save_as_buffer.remove(self.save_as_cursor);
+                }
+            }
+            KeyCode::Left => {
+                if self.save_as_cursor > 0 {
+                    self.save_as_cursor -= 1;
+                }
+            }
+            KeyCode::Right => {
+                if self.save_as_cursor < self.save_as_buffer.len() {
+                    self.save_as_cursor += 1;
+                }
+            }
+            KeyCode::Home => self.save_as_cursor = 0,
+            KeyCode::End => self.save_as_cursor = self.save_as_buffer.len(),
+            _ => {}
+        }
+        Ok(false)
     }
 
     fn draw(&self, f: &mut Frame) {
         draw_main_ui(f, self);
-        
+
         match &self.mode {
             AppMode::Editing => draw_edit_dialog(f, self),
             AppMode::SaveDialog => draw_save_dialog(f),
+            AppMode::SaveAsDialog => draw_save_as_dialog(f, self),
+            AppMode::BrowseDialog => draw_browse_dialog(f, self),
             AppMode::ErrorDialog(msg) => draw_error_dialog(f, msg),
             _ => {}
         }
@@ -308,7 +516,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    
+
     let (json_value, file_path) = if args.len() > 1 {
         let path = PathBuf::from(&args[1]);
         let content = std::fs::read_to_string(&path)?;
@@ -320,7 +528,7 @@ fn main() -> Result<()> {
 
     enable_raw_mode()?;
     stdout().execute(EnterAlternateScreen)?;
-    
+
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let mut app = App::new(json_value, file_path);
     

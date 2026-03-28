@@ -70,7 +70,7 @@ fn draw_json_tree(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     let status_text = if matches!(app.mode, AppMode::Normal) {
-        "↑↓: Navigate | ←→: Collapse/Expand | Enter: Edit | Space: Toggle | D: Delete | Ctrl+S: Save | Q: Quit | N: Expand All | M: Collapse All"
+        "↑↓: Navigate | ←→: Collapse/Expand | Enter: Edit | Space: Toggle | D: Delete | Ctrl+S: Save | Alt+S: Save As | Ctrl+O: Open | Q: Quit | N: Expand All | M: Collapse All"
     } else {
         ""
     };
@@ -110,7 +110,7 @@ pub fn draw_edit_dialog(f: &mut Frame, app: &App) {
     let inner_area = area.inner(ratatui::layout::Margin::new(1, 1)); // Account for borders
     let cursor_x = inner_area.x + (app.edit_cursor as u16).min(inner_area.width - 1);
     let cursor_y = inner_area.y + 2; // Line 3 (0-indexed: 2)
-    
+
     // Ensure cursor is within bounds
     if cursor_x < inner_area.x + inner_area.width && cursor_y < inner_area.y + inner_area.height {
         f.set_cursor_position((cursor_x, cursor_y));
@@ -118,8 +118,8 @@ pub fn draw_edit_dialog(f: &mut Frame, app: &App) {
 }
 
 pub fn draw_save_dialog(f: &mut Frame) {
-    let area = centered_rect(50, 20, f.area());
-    
+    let area = centered_rect(60, 25, f.area());
+
     let block = Block::default()
         .title("Save Changes?")
         .borders(Borders::ALL)
@@ -129,6 +129,7 @@ pub fn draw_save_dialog(f: &mut Frame) {
         Line::from("The file has been modified."),
         Line::from(""),
         Line::from("Press Y or Enter to save and quit"),
+        Line::from("Press A for Save As (save to new file)"),
         Line::from("Press N or Escape to quit without saving"),
     ]);
 
@@ -136,6 +137,72 @@ pub fn draw_save_dialog(f: &mut Frame) {
 
     f.render_widget(Clear, area);
     f.render_widget(paragraph, area);
+}
+
+pub fn draw_save_as_dialog(f: &mut Frame, app: &App) {
+    let area = centered_rect(70, 30, f.area());
+    
+    let block = Block::default()
+        .title("Save As")
+        .borders(Borders::ALL)
+        .style(Style::default().fg(Color::Green));
+
+    let content = vec![
+        Line::from("Enter file path:"),
+        Line::from(""),
+        Line::from(app.save_as_buffer.clone()),
+        Line::from(""),
+        Line::from("Press Enter to save, Esc to cancel"),
+    ];
+
+    let paragraph = Paragraph::new(content)
+        .block(block)
+        .wrap(Wrap { trim: true });
+
+    f.render_widget(Clear, area);
+    f.render_widget(paragraph, area);
+
+    // Calculate cursor position correctly
+    let inner_area = area.inner(ratatui::layout::Margin::new(1, 1));
+    let cursor_x = inner_area.x + (app.save_as_cursor as u16).min(inner_area.width - 1);
+    let cursor_y = inner_area.y + 2;
+
+    if cursor_x < inner_area.x + inner_area.width && cursor_y < inner_area.y + inner_area.height {
+        f.set_cursor_position((cursor_x, cursor_y));
+    }
+}
+
+pub fn draw_browse_dialog(f: &mut Frame, app: &crate::App) {
+    let area = centered_rect(70, 30, f.area());
+
+    let block = Block::default()
+        .title("Open File (Enter path)")
+        .borders(Borders::ALL)
+        .style(Style::default().fg(Color::Blue));
+
+    let content = vec![
+        Line::from("Enter file path:"),
+        Line::from(""),
+        Line::from(app.browse_buffer.clone()),
+        Line::from(""),
+        Line::from("Press Enter to open, Esc to cancel"),
+    ];
+
+    let paragraph = Paragraph::new(content)
+        .block(block)
+        .wrap(Wrap { trim: true });
+
+    f.render_widget(Clear, area);
+    f.render_widget(paragraph, area);
+
+    // Calculate cursor position correctly
+    let inner_area = area.inner(ratatui::layout::Margin::new(1, 1));
+    let cursor_x = inner_area.x + (app.browse_cursor as u16).min(inner_area.width - 1);
+    let cursor_y = inner_area.y + 2;
+
+    if cursor_x < inner_area.x + inner_area.width && cursor_y < inner_area.y + inner_area.height {
+        f.set_cursor_position((cursor_x, cursor_y));
+    }
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
