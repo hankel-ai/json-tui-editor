@@ -269,14 +269,80 @@ impl JsonTree {
         if let Some(node) = self.nodes.get(&self.selected_id) {
             let parent_id = node.parent;
             let node_id = self.selected_id;
+            let node_key = node.key.clone();
             
             // Move selection to parent or previous sibling
             self.selected_id = parent_id.unwrap_or(self.root_id);
+            
+            // Get the deleted node's index in the parent's children if it's an array
+            let deleted_index: Option<usize> = if let Some(pid) = parent_id {
+                if let Some(parent) = self.nodes.get(&pid) {
+                    if let Value::Array(_) = &parent.value {
+                        node_key.as_ref().and_then(|k| k.parse::<usize>().ok())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             
             // Remove from parent's children
             if let Some(parent) = parent_id.and_then(|id| self.nodes.get_mut(&id)) {
                 parent.children.retain(|&id| id != node_id);
                 parent.expanded = !parent.children.is_empty() || parent.expanded;
+                
+                // Update the parent's JSON value
+                match &mut parent.value {
+                    Value::Array(arr) => {
+                        if let Some(idx) = deleted_index {
+                            if idx < arr.len() {
+                                arr.remove(idx);
+                            }
+                        }
+                    }
+                    Value::Object(obj) => {
+                        if let Some(key) = &node_key {
+                            obj.remove(key);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            
+            // Update remaining children's keys (only for arrays after deletion)
+            if let Some(pid) = parent_id {
+                if let Some(parent) = self.nodes.get(&pid) {
+                    if matches!(&parent.value, Value::Array(_)) {
+                        // Get all children that need reindexing
+                        let children_to_update: Vec<(usize, usize)> = parent.children
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(new_idx, &child_id)| {
+                                self.nodes.get(&child_id).and_then(|child| {
+                                    child.key.as_ref().and_then(|k| {
+                                        k.parse::<usize>().ok().and_then(|old_idx| {
+                                            if old_idx != new_idx {
+                                                Some((child_id, new_idx))
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    })
+                                })
+                            })
+                            .collect();
+                        
+                        // Update the keys
+                        for (child_id, new_idx) in children_to_update {
+                            if let Some(child) = self.nodes.get_mut(&child_id) {
+                                child.key = Some(new_idx.to_string());
+                            }
+                        }
+                    }
+                }
             }
             
             // Remove node and all its descendants
