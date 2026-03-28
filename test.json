@@ -1,0 +1,28 @@
+{
+  "config": {
+    "debug": true,
+    "timeout": 30
+  },
+  "count": 42,
+  "enabled": true,
+  "metadata": null,
+  "name": "Example JSN File",
+  "users": [
+    {
+      "id": 1,
+      "name": "Alice",
+      "roles": [
+        "admin",
+        "user"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "Bob",
+      "roles": [
+        "user"
+      ]
+    }
+  ],
+  "version": "1.0.0"
+}
