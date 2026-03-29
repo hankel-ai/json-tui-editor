@@ -57,7 +57,8 @@ pub struct App {
     pub exit_after_save_as: bool,
     pub add_buffer: String,
     pub add_cursor: usize,
-    pub add_target: AddTarget,  // What we're adding (key or value)
+    pub add_target: AddTarget, // What we're adding (key or value)
+    pub original_trailing: String, // Trailing content after JSON (preserved on save)
 }
 
 impl App {
@@ -79,6 +80,7 @@ impl App {
             add_buffer: String::new(),
             add_cursor: 0,
             add_target: AddTarget::NewKey,
+            original_trailing: String::new(),
         }
     }
 
@@ -375,12 +377,19 @@ impl App {
         serde_json::from_str::<Value>(&json_string)
             .map_err(|e| anyhow::anyhow!("JSON validation failed: {}", e))?;
 
-        std::fs::write(&path, json_string)?;
+        // Append original trailing content if any (preserves file endings)
+        let content_to_write = if self.original_trailing.is_empty() {
+            json_string
+        } else {
+            format!("{}{}", json_string, self.original_trailing)
+        };
+
+        std::fs::write(&path, content_to_write)?;
         self.tree.mark_saved();
 
         Ok(())
     }
-    
+
     fn save_as_file(&mut self) -> Result<()> {
         let path = PathBuf::from(&self.save_as_buffer);
 
@@ -392,7 +401,15 @@ impl App {
         serde_json::from_str::<Value>(&json_string)
             .map_err(|e| anyhow::anyhow!("JSON validation failed: {}", e))?;
 
-        std::fs::write(&path, &json_string)?;
+        // For Save As, don't preserve trailing content (new file)
+        // Append original trailing content if any (preserves file endings)
+        let content_to_write = if self.original_trailing.is_empty() {
+            json_string
+        } else {
+            format!("{}{}", json_string, self.original_trailing)
+        };
+
+        std::fs::write(&path, &content_to_write)?;
         self.file_path = Some(path);
         self.tree.mark_saved();
         self.save_as_buffer.clear();
@@ -400,7 +417,7 @@ impl App {
 
         Ok(())
     }
-    
+
     fn start_save_as(&mut self) {
         self.save_as_buffer = self.file_path.as_ref()
             .map(|p| p.to_string_lossy().to_string())
@@ -445,10 +462,12 @@ impl App {
 
     fn load_file(&mut self, path: &std::path::Path) -> Result<()> {
         let content = std::fs::read_to_string(path)?;
-        let value: Value = serde_json::from_str(&content)?;
-        
+        let (json_str, trailing) = extract_trailing_content(&content);
+        let value: Value = serde_json::from_str(json_str)?;
+
         self.file_path = Some(path.to_path_buf());
         self.tree = JsonTree::new(value);
+        self.original_trailing = trailing;
         self.mode = AppMode::Normal;
         Ok(())
     }
@@ -745,16 +764,81 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
+fn extract_trailing_content(content: &str) -> (&str, String) {
+    // Find the end of valid JSON by parsing and tracking position
+    // This finds where the JSON structure actually ends
+    let trimmed = content.trim_start();
+    
+    if trimmed.is_empty() {
+        return (content, String::new());
+    }
+    
+    // Track braces to find where JSON ends
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape_next = false;
+    let mut json_end = 0usize;
+    
+    for (i, c) in trimmed.char_indices() {
+        if escape_next {
+            escape_next = false;
+            continue;
+        }
+        if c == '\\' {
+            escape_next = true;
+            continue;
+        }
+        if c == '"' && !escape_next {
+            in_string = !in_string;
+            continue;
+        }
+        if !in_string {
+            match c {
+                '{' | '[' => {
+                    if depth == 0 {
+                        json_end = i;
+                    }
+                    depth += 1;
+                }
+                '}' | ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        json_end = i + c.len_utf8();
+                        break;
+                    }
+                }
+                _ => {
+                    if depth == 0 && !c.is_whitespace() {
+                        // First non-whitespace, non-brace char
+                        json_end = i;
+                    }
+                }
+            }
+        }
+    }
+    
+    if json_end == 0 {
+        // No proper JSON found, treat entire content as trailing
+        return ("", content.to_string());
+    }
+    
+    let json_part = &trimmed[..json_end];
+    let trailing = &trimmed[json_end..];
+    
+    (json_part, trailing.to_string())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
-    let (json_value, file_path) = if args.len() > 1 {
+    let (json_value, file_path, trailing_content) = if args.len() > 1 {
         let path = PathBuf::from(&args[1]);
         let content = std::fs::read_to_string(&path)?;
-        let value: Value = serde_json::from_str(&content)?;
-        (value, Some(path))
+        let (json_str, trailing) = extract_trailing_content(&content);
+        let value: Value = serde_json::from_str(json_str)?;
+        (value, Some(path), trailing)
     } else {
-        (Value::Object(serde_json::Map::new()), None)
+        (Value::Object(serde_json::Map::new()), None, String::new())
     };
 
     enable_raw_mode()?;
@@ -762,7 +846,8 @@ fn main() -> Result<()> {
 
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let mut app = App::new(json_value, file_path);
-    
+    app.original_trailing = trailing_content;
+
     let result = app.run(&mut terminal);
     
     disable_raw_mode()?;
