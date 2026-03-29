@@ -20,7 +20,7 @@ pub mod json_tree;
 mod ui;
 
 use json_tree::JsonTree;
-use ui::{draw_add_dialog, draw_browse_dialog, draw_edit_dialog, draw_edit_key_dialog, draw_main_ui, draw_save_as_dialog, draw_save_dialog};
+use ui::{draw_add_dialog, draw_browse_dialog, draw_edit_dialog, draw_edit_key_dialog, draw_main_ui, draw_overwrite_dialog, draw_save_as_dialog, draw_save_dialog};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppMode {
@@ -29,6 +29,7 @@ pub enum AppMode {
     EditingKey,   // Editing the key name
     SaveDialog,
     SaveAsDialog,
+    OverwriteDialog, // Confirm overwrite of existing file
     BrowseDialog,
     AddDialog,    // New dialog for adding items
     ErrorDialog(String),
@@ -59,6 +60,7 @@ pub struct App {
     pub add_cursor: usize,
     pub add_target: AddTarget, // What we're adding (key or value)
     pub original_trailing: String, // Trailing content after JSON (preserved on save)
+    pub overwrite_path: Option<PathBuf>, // Path waiting for overwrite confirmation
 }
 
 impl App {
@@ -81,6 +83,7 @@ impl App {
             add_cursor: 0,
             add_target: AddTarget::NewKey,
             original_trailing: String::new(),
+            overwrite_path: None,
         }
     }
 
@@ -117,6 +120,11 @@ impl App {
                 }
                 AppMode::AddDialog => {
                     self.handle_add_key(key)?;
+                }
+                AppMode::OverwriteDialog => {
+                    if self.handle_overwrite_key(key)? {
+                        return Ok(());
+                    }
                 }
                 AppMode::ErrorDialog(_) => {
                     self.mode = AppMode::Normal;
@@ -390,9 +398,24 @@ impl App {
         Ok(())
     }
 
-    fn save_as_file(&mut self) -> Result<()> {
+    fn save_as_file(&mut self) -> Result<bool> {
         let path = PathBuf::from(&self.save_as_buffer);
 
+        // Check if file already exists
+        if path.exists() {
+            // Store the path and show overwrite dialog
+            self.overwrite_path = Some(path);
+            self.mode = AppMode::OverwriteDialog;
+            return Ok(false); // Did not save yet, waiting for confirmation
+        }
+
+        // File doesn't exist, proceed with save
+        self.perform_save_as(&path)?;
+
+        Ok(true) // Successfully saved
+    }
+
+    fn perform_save_as(&mut self, path: &PathBuf) -> Result<()> {
         // Validate and serialize JSON
         let json_value = self.tree.to_json();
         let json_string = serde_json::to_string_pretty(&json_value)?;
@@ -401,7 +424,6 @@ impl App {
         serde_json::from_str::<Value>(&json_string)
             .map_err(|e| anyhow::anyhow!("JSON validation failed: {}", e))?;
 
-        // For Save As, don't preserve trailing content (new file)
         // Append original trailing content if any (preserves file endings)
         let content_to_write = if self.original_trailing.is_empty() {
             json_string
@@ -409,8 +431,8 @@ impl App {
             format!("{}{}", json_string, self.original_trailing)
         };
 
-        std::fs::write(&path, &content_to_write)?;
-        self.file_path = Some(path);
+        std::fs::write(path, &content_to_write)?;
+        self.file_path = Some(path.clone());
         self.tree.mark_saved();
         self.save_as_buffer.clear();
         self.save_as_cursor = 0;
@@ -660,16 +682,24 @@ impl App {
                 return Ok(false);
             }
             KeyCode::Enter => {
-                if let Err(e) = self.save_as_file() {
-                    self.mode = AppMode::ErrorDialog(format!("Save As failed: {}", e));
-                    return Ok(false);
-                } else {
-                    // Check if we should exit after Save As
-                    if self.exit_after_save_as {
-                        self.exit_after_save_as = false;
-                        return Ok(true); // Exit application
-                    } else {
-                        self.mode = AppMode::Normal;
+                match self.save_as_file() {
+                    Ok(true) => {
+                        // File was successfully saved
+                        if self.exit_after_save_as {
+                            self.exit_after_save_as = false;
+                            return Ok(true); // Exit application
+                        } else {
+                            self.mode = AppMode::Normal;
+                            return Ok(false);
+                        }
+                    }
+                    Ok(false) => {
+                        // Overwrite dialog shown, waiting for confirmation
+                        // Do nothing here, mode was already changed to OverwriteDialog
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        self.mode = AppMode::ErrorDialog(format!("Save As failed: {}", e));
                         return Ok(false);
                     }
                 }
@@ -706,6 +736,37 @@ impl App {
         Ok(false)
     }
 
+    fn handle_overwrite_key(&mut self, key: KeyEvent) -> Result<bool> {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => {
+                // User confirmed overwrite
+                if let Some(path) = self.overwrite_path.take() {
+                    if let Err(e) = self.perform_save_as(&path) {
+                        self.mode = AppMode::ErrorDialog(format!("Save As failed: {}", e));
+                        return Ok(false);
+                    }
+                    // Check if we should exit after Save As
+                    if self.exit_after_save_as {
+                        self.exit_after_save_as = false;
+                        return Ok(true); // Signal to exit application
+                    }
+                }
+                self.mode = AppMode::Normal;
+                return Ok(false);
+            }
+            KeyCode::Char('n') | KeyCode::Esc => {
+                // User cancelled overwrite
+                self.overwrite_path = None;
+                // Clear the exit flag since we're not exiting
+                self.exit_after_save_as = false;
+                self.mode = AppMode::SaveAsDialog; // Return to Save As dialog
+                return Ok(false);
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
     fn draw(&self, f: &mut Frame) {
         draw_main_ui(f, self);
 
@@ -714,6 +775,7 @@ impl App {
             AppMode::EditingKey => draw_edit_key_dialog(f, self),
             AppMode::SaveDialog => draw_save_dialog(f),
             AppMode::SaveAsDialog => draw_save_as_dialog(f, self),
+            AppMode::OverwriteDialog => draw_overwrite_dialog(f, self),
             AppMode::BrowseDialog => draw_browse_dialog(f, self),
             AppMode::AddDialog => draw_add_dialog(f, self),
             AppMode::ErrorDialog(msg) => draw_error_dialog(f, msg),

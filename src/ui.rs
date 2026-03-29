@@ -225,6 +225,31 @@ pub fn draw_save_as_dialog(f: &mut Frame, app: &App) {
     }
 }
 
+pub fn draw_overwrite_dialog(f: &mut Frame, app: &crate::App) {
+    let area = centered_rect(60, 25, f.area());
+
+    let block = Block::default()
+        .title("File Already Exists")
+        .borders(Borders::ALL)
+        .style(Style::default().fg(Color::Red));
+
+    let path_str = app.overwrite_path.as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "Unknown".to_string());
+
+    let text = Text::from(vec![
+        Line::from(format!("The file '{}' already exists.", path_str)),
+        Line::from(""),
+        Line::from("Press Y or Enter to overwrite"),
+        Line::from("Press N or Escape to cancel and return to Save As"),
+    ]);
+
+    let paragraph = Paragraph::new(text).block(block);
+
+    f.render_widget(Clear, area);
+    f.render_widget(paragraph, area);
+}
+
 pub fn draw_browse_dialog(f: &mut Frame, app: &crate::App) {
     let area = centered_rect(70, 30, f.area());
 
