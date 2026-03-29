@@ -20,16 +20,25 @@ pub mod json_tree;
 mod ui;
 
 use json_tree::JsonTree;
-use ui::{draw_browse_dialog, draw_edit_dialog, draw_main_ui, draw_save_as_dialog, draw_save_dialog};
+use ui::{draw_add_dialog, draw_browse_dialog, draw_edit_dialog, draw_edit_key_dialog, draw_main_ui, draw_save_as_dialog, draw_save_dialog};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppMode {
     Normal,
-    Editing,
+    Editing,      // Editing the value
+    EditingKey,   // Editing the key name
     SaveDialog,
     SaveAsDialog,
     BrowseDialog,
+    AddDialog,    // New dialog for adding items
     ErrorDialog(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AddTarget {
+    NewKey,      // Adding a new key-value pair to an object
+    NewValue,    // Adding a new value to an array
+    Clone,       // Cloning the current node
 }
 
 #[derive(Debug)]
@@ -46,6 +55,9 @@ pub struct App {
     pub browse_buffer: String,
     pub browse_cursor: usize,
     pub exit_after_save_as: bool,
+    pub add_buffer: String,
+    pub add_cursor: usize,
+    pub add_target: AddTarget,  // What we're adding (key or value)
 }
 
 impl App {
@@ -64,6 +76,9 @@ impl App {
             browse_buffer: String::new(),
             browse_cursor: 0,
             exit_after_save_as: false,
+            add_buffer: String::new(),
+            add_cursor: 0,
+            add_target: AddTarget::NewKey,
         }
     }
 
@@ -79,9 +94,12 @@ impl App {
                                 return Ok(());
                             }
                         }
-                        AppMode::Editing => {
-                            self.handle_edit_key(key);
-                        }
+                AppMode::Editing => {
+                    self.handle_edit_key(key);
+                }
+                AppMode::EditingKey => {
+                    self.handle_edit_key_key(key)?;
+                }
                         AppMode::SaveDialog => {
                             if self.handle_save_key(key).unwrap_or(false) {
                                 return Ok(());
@@ -95,10 +113,13 @@ impl App {
                 AppMode::BrowseDialog => {
                     self.handle_browse_key(key);
                 }
-                        AppMode::ErrorDialog(_) => {
-                            self.mode = AppMode::Normal;
-                            self.error_message = None;
-                        }
+                AppMode::AddDialog => {
+                    self.handle_add_key(key)?;
+                }
+                AppMode::ErrorDialog(_) => {
+                    self.mode = AppMode::Normal;
+                    self.error_message = None;
+                }
                     }
                 }
             }
@@ -120,9 +141,17 @@ impl App {
             KeyCode::Right => self.tree.expand_current(),
             KeyCode::Enter => self.start_editing(),
             KeyCode::Char(' ') => self.tree.toggle_current(),
-            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
-                if key.code == KeyCode::Char('d') || key.code == KeyCode::Delete {
-                    self.tree.delete_current();
+            KeyCode::Char('d') | KeyCode::Delete => {
+                self.tree.delete_current();
+            }
+            KeyCode::Char('c') => {
+                // Clone current node
+                self.tree.clone_current();
+            }
+            KeyCode::Char('a') => {
+                // Add new item - only if current node is array or object
+                if self.tree.can_add_child() {
+                    self.start_add_dialog();
                 }
             }
             KeyCode::Char('s') => {
@@ -139,9 +168,77 @@ impl App {
             }
             KeyCode::Char('n') => self.tree.expand_all(),
             KeyCode::Char('m') => self.tree.collapse_all(),
+            KeyCode::Char('k') => {
+                // Edit key name (only if parent is an object)
+                if self.tree.can_edit_key() {
+                    self.start_editing_key();
+                }
+            }
             _ => {}
         }
         Ok(false)
+    }
+
+    fn start_editing_key(&mut self) {
+        if let Some(key) = self.tree.get_selected_key() {
+            self.edit_buffer = key;
+            self.edit_cursor = self.edit_buffer.len();
+            self.mode = AppMode::EditingKey;
+        }
+    }
+
+    fn apply_key_edit(&mut self) -> Result<()> {
+        let new_key = self.edit_buffer.trim().to_string();
+        if new_key.is_empty() {
+            return Err(anyhow::anyhow!("Key cannot be empty"));
+        }
+        self.tree.update_selected_key(new_key)?;
+        self.mode = AppMode::Normal;
+        self.edit_buffer.clear();
+        Ok(())
+    }
+
+    fn handle_edit_key_key(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = AppMode::Normal;
+                self.edit_buffer.clear();
+            }
+            KeyCode::Enter => {
+                if let Err(e) = self.apply_key_edit() {
+                    self.mode = AppMode::ErrorDialog(format!("Invalid key: {}", e));
+                }
+            }
+            KeyCode::Char(c) => {
+                self.edit_buffer.insert(self.edit_cursor, c);
+                self.edit_cursor += 1;
+            }
+            KeyCode::Backspace => {
+                if self.edit_cursor > 0 {
+                    self.edit_cursor -= 1;
+                    self.edit_buffer.remove(self.edit_cursor);
+                }
+            }
+            KeyCode::Delete => {
+                if self.edit_cursor < self.edit_buffer.len() {
+                    self.edit_buffer.remove(self.edit_cursor);
+                }
+            }
+            KeyCode::Left => {
+                if self.edit_cursor > 0 {
+                    self.edit_cursor -= 1;
+                }
+            }
+            KeyCode::Right => {
+                if self.edit_cursor < self.edit_buffer.len() {
+                    self.edit_cursor += 1;
+                }
+            }
+            KeyCode::Home => self.edit_cursor = 0,
+            KeyCode::End => self.edit_cursor = self.edit_buffer.len(),
+            _ => {}
+        }
+        Ok(())
     }
 
     fn handle_edit_key(&mut self, key: KeyEvent) {
@@ -402,6 +499,138 @@ impl App {
         }
     }
 
+    fn start_add_dialog(&mut self) {
+        self.add_buffer = String::from("");
+        self.add_cursor = 0;
+        
+        // Determine what we're adding based on current node
+        if let Some(node) = self.tree.get_selected_node() {
+            self.add_target = match &node.value {
+                Value::Object(_) => AddTarget::NewKey,
+                Value::Array(_) => AddTarget::NewValue,
+                _ => AddTarget::Clone,
+            };
+        } else {
+            self.add_target = AddTarget::NewKey;
+        }
+        
+        self.mode = AppMode::AddDialog;
+    }
+
+    fn handle_add_key(&mut self, key: KeyEvent) -> Result<bool> {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = AppMode::Normal;
+                self.add_buffer.clear();
+                self.add_cursor = 0;
+                return Ok(false);
+            }
+            KeyCode::Enter => {
+                // Parse the input
+                let trimmed = self.add_buffer.trim();
+                if trimmed.is_empty() {
+                    self.mode = AppMode::Normal;
+                    return Ok(false);
+                }
+
+                if self.add_target == AddTarget::NewKey {
+                    // For objects, we need a key and value
+                    // Format: "key": value or just value (key will be auto-generated)
+                    if let Some(colon_pos) = trimmed.find(':') {
+                        let key = trimmed[..colon_pos].trim().to_string();
+                        let val_str = trimmed[colon_pos + 1..].trim();
+                        let val = self.parse_value(val_str)?;
+                        self.tree.add_child(val, Some(key));
+                    } else {
+                        // Auto-generate a key
+                        let val = self.parse_value(trimmed)?;
+                        self.tree.add_child(val, None);
+                    }
+                } else {
+                    // For arrays or clone, just parse the value
+                    let val = self.parse_value(trimmed)?;
+                    self.tree.add_child(val, None);
+                }
+                
+                self.mode = AppMode::Normal;
+                self.add_buffer.clear();
+                self.add_cursor = 0;
+                return Ok(false);
+            }
+            KeyCode::Char(c) => {
+                self.add_buffer.insert(self.add_cursor, c);
+                self.add_cursor += 1;
+            }
+            KeyCode::Backspace => {
+                if self.add_cursor > 0 {
+                    self.add_cursor -= 1;
+                    self.add_buffer.remove(self.add_cursor);
+                }
+            }
+            KeyCode::Delete => {
+                if self.add_cursor < self.add_buffer.len() {
+                    self.add_buffer.remove(self.add_cursor);
+                }
+            }
+            KeyCode::Left => {
+                if self.add_cursor > 0 {
+                    self.add_cursor -= 1;
+                }
+            }
+            KeyCode::Right => {
+                if self.add_cursor < self.add_buffer.len() {
+                    self.add_cursor += 1;
+                }
+            }
+            KeyCode::Home => self.add_cursor = 0,
+            KeyCode::End => self.add_cursor = self.add_buffer.len(),
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn parse_value(&self, s: &str) -> Result<Value> {
+        let trimmed = s.trim();
+
+        // Try parsing as various types
+        if trimmed == "null" {
+            return Ok(Value::Null);
+        }
+
+        if trimmed == "true" {
+            return Ok(Value::Bool(true));
+        }
+
+        if trimmed == "false" {
+            return Ok(Value::Bool(false));
+        }
+
+        // Try integer first, then float
+        if let Ok(n) = trimmed.parse::<i64>() {
+            return Ok(Value::Number(serde_json::Number::from(n)));
+        }
+
+        if let Ok(n) = trimmed.parse::<f64>() {
+            return Ok(Value::Number(
+                serde_json::Number::from_f64(n).unwrap_or_else(|| serde_json::Number::from(0))
+            ));
+        }
+
+        // Try JSON object/array
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return serde_json::from_str(trimmed)
+                .map_err(|e| anyhow::anyhow!("Invalid JSON: {}", e));
+        }
+
+        // Default to string (remove quotes if present)
+        if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() > 1 {
+            return Ok(Value::String(trimmed[1..trimmed.len()-1].to_string()));
+        }
+
+        // Default to string
+        Ok(Value::String(trimmed.to_string()))
+    }
+
     fn handle_save_as_key(&mut self, key: KeyEvent) -> Result<bool> {
         match key.code {
             KeyCode::Esc => {
@@ -463,9 +692,11 @@ impl App {
 
         match &self.mode {
             AppMode::Editing => draw_edit_dialog(f, self),
+            AppMode::EditingKey => draw_edit_key_dialog(f, self),
             AppMode::SaveDialog => draw_save_dialog(f),
             AppMode::SaveAsDialog => draw_save_as_dialog(f, self),
             AppMode::BrowseDialog => draw_browse_dialog(f, self),
+            AppMode::AddDialog => draw_add_dialog(f, self),
             AppMode::ErrorDialog(msg) => draw_error_dialog(f, msg),
             _ => {}
         }

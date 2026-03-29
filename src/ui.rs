@@ -36,21 +36,40 @@ fn draw_json_tree(f: &mut Frame, app: &App, area: Rect) {
         .borders(Borders::ALL);
 
     let visible_nodes = app.tree.get_visible_nodes();
-    let items: Vec<ListItem> = visible_nodes
+    
+    // Calculate scroll offset to keep selected item visible
+    let inner_area = area.inner(ratatui::layout::Margin::new(1, 1));
+    let visible_height = inner_area.height as usize;
+    
+    // Get the index of the selected node
+    let selected_index = app.tree.get_selected_index();
+    let scroll_offset = if selected_index >= visible_height {
+        selected_index.saturating_sub(visible_height / 2)
+    } else {
+        0
+    };
+    
+    // Slice the visible nodes based on scroll offset
+    let start_idx = scroll_offset;
+    let end_idx = (scroll_offset + visible_height).min(visible_nodes.len());
+    let display_nodes = &visible_nodes[start_idx..end_idx];
+    
+    let items: Vec<ListItem> = display_nodes
         .iter()
         .enumerate()
-        .map(|(_idx, node)| {
-            let is_selected = node.id == app.tree.get_selected_node().map_or(0, |n| n.id);
-            
-            let indent = "  ".repeat(node.depth);
+        .map(|(idx, node)| {
+            let actual_idx = start_idx + idx;
+            let is_selected = actual_idx == selected_index;
+
+            let indent = " ".repeat(node.depth);
             let expand_icon = if node.has_children() {
                 if node.expanded { "▼ " } else { "▶ " }
             } else {
                 "  "
             };
-            
+
             let content = format!("{}{}{}", indent, expand_icon, node.get_display_name());
-            
+
             let style = if is_selected {
                 Style::default()
                     .bg(Color::Blue)
@@ -59,7 +78,7 @@ fn draw_json_tree(f: &mut Frame, app: &App, area: Rect) {
             } else {
                 Style::default()
             };
-            
+
             ListItem::new(content).style(style)
         })
         .collect();
@@ -70,7 +89,7 @@ fn draw_json_tree(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     let status_text = if matches!(app.mode, AppMode::Normal) {
-        "↑↓: Navigate | ←→: Collapse/Expand | Enter: Edit | Space: Toggle | D: Delete | Ctrl+S: Save | Alt+S: Save As | Ctrl+O: Open | Q: Quit | N: Expand All | M: Collapse All"
+        "↑↓: Navigate | ←→: Expand/Collapse | Enter: Edit | Space: Toggle | N: Expand All | M: Collapse All | D: Delete | C: Clone | A: Add | K: Edit Key | Ctrl+S: Save | Alt+S: Save As | Ctrl+O: Open | Q: Quit"
     } else {
         ""
     };
@@ -110,6 +129,40 @@ pub fn draw_edit_dialog(f: &mut Frame, app: &App) {
     let inner_area = area.inner(ratatui::layout::Margin::new(1, 1)); // Account for borders
     let cursor_x = inner_area.x + (app.edit_cursor as u16).min(inner_area.width - 1);
     let cursor_y = inner_area.y + 2; // Line 3 (0-indexed: 2)
+
+    // Ensure cursor is within bounds
+    if cursor_x < inner_area.x + inner_area.width && cursor_y < inner_area.y + inner_area.height {
+        f.set_cursor_position((cursor_x, cursor_y));
+    }
+}
+
+pub fn draw_edit_key_dialog(f: &mut Frame, app: &App) {
+    let area = centered_rect(70, 30, f.area());
+
+    let block = Block::default()
+        .title("Edit Key Name")
+        .borders(Borders::ALL)
+        .style(Style::default().fg(Color::Cyan));
+
+    let content = vec![
+        Line::from("Enter new key name:"),
+        Line::from(""),
+        Line::from(app.edit_buffer.clone()),
+        Line::from(""),
+        Line::from("Press Enter to save, Esc to cancel"),
+    ];
+
+    let paragraph = Paragraph::new(content)
+        .block(block)
+        .wrap(Wrap { trim: true });
+
+    f.render_widget(Clear, area);
+    f.render_widget(paragraph, area);
+
+    // Calculate cursor position correctly
+    let inner_area = area.inner(ratatui::layout::Margin::new(1, 1));
+    let cursor_x = inner_area.x + (app.edit_cursor as u16).min(inner_area.width - 1);
+    let cursor_y = inner_area.y + 2;
 
     // Ensure cursor is within bounds
     if cursor_x < inner_area.x + inner_area.width && cursor_y < inner_area.y + inner_area.height {
@@ -198,6 +251,49 @@ pub fn draw_browse_dialog(f: &mut Frame, app: &crate::App) {
     // Calculate cursor position correctly
     let inner_area = area.inner(ratatui::layout::Margin::new(1, 1));
     let cursor_x = inner_area.x + (app.browse_cursor as u16).min(inner_area.width - 1);
+    let cursor_y = inner_area.y + 2;
+
+    if cursor_x < inner_area.x + inner_area.width && cursor_y < inner_area.y + inner_area.height {
+        f.set_cursor_position((cursor_x, cursor_y));
+    }
+}
+
+pub fn draw_add_dialog(f: &mut Frame, app: &crate::App) {
+    let area = centered_rect(70, 40, f.area());
+
+    let block = Block::default()
+        .title("Add New Item")
+        .borders(Borders::ALL)
+        .style(Style::default().fg(Color::Magenta));
+
+    let hint_text = match app.add_target {
+        crate::AddTarget::NewKey => "Enter key-value as: \"key\": value (e.g., \"name\": \"John\")",
+        crate::AddTarget::NewValue => "Enter value (e.g., \"text\", 42, true, null, {..}, [..])",
+        crate::AddTarget::Clone => "Enter value to add (or leave empty to clone selected)",
+    };
+
+    let content = vec![
+        Line::from("Enter value to add:"),
+        Line::from(""),
+        Line::from(app.add_buffer.clone()),
+        Line::from(""),
+        Line::from(hint_text),
+        Line::from(""),
+        Line::from("Examples: \"text\", 42, 3.14, true, false, null, {}, []"),
+        Line::from(""),
+        Line::from("Press Enter to add, Esc to cancel"),
+    ];
+
+    let paragraph = Paragraph::new(content)
+        .block(block)
+        .wrap(Wrap { trim: true });
+
+    f.render_widget(Clear, area);
+    f.render_widget(paragraph, area);
+
+    // Calculate cursor position correctly
+    let inner_area = area.inner(ratatui::layout::Margin::new(1, 1));
+    let cursor_x = inner_area.x + (app.add_cursor as u16).min(inner_area.width - 1);
     let cursor_y = inner_area.y + 2;
 
     if cursor_x < inner_area.x + inner_area.width && cursor_y < inner_area.y + inner_area.height {

@@ -190,6 +190,10 @@ impl JsonTree {
         self.nodes.get_mut(&self.selected_id)
     }
 
+    pub fn get_selected_index(&self) -> usize {
+        self.visible_ids.iter().position(|&id| id == self.selected_id).unwrap_or(0)
+    }
+
     pub fn get_visible_nodes(&self) -> Vec<&JsonNode> {
         self.visible_ids
             .iter()
@@ -412,6 +416,250 @@ impl JsonTree {
 
     pub fn mark_saved(&mut self) {
         self.modified = false;
+    }
+
+    pub fn can_edit_key(&self) -> bool {
+        if let Some(node) = self.get_selected_node() {
+            // Can edit key if node has a parent and parent is an object
+            if let Some(parent_id) = node.parent {
+                if let Some(parent) = self.nodes.get(&parent_id) {
+                    return matches!(parent.value, Value::Object(_));
+                }
+            }
+        }
+        false
+    }
+
+    pub fn get_selected_key(&self) -> Option<String> {
+        self.get_selected_node()?.key.clone()
+    }
+
+    pub fn update_selected_key(&mut self, new_key: String) -> Result<()> {
+        if self.selected_id == self.root_id {
+            return Err(anyhow::anyhow!("Cannot edit root key"));
+        }
+
+        let node = self.nodes.get(&self.selected_id).ok_or_else(|| anyhow::anyhow!("Node not found"))?;
+        let parent_id = node.parent.ok_or_else(|| anyhow::anyhow!("Node has no parent"))?;
+        let old_key = node.key.clone().ok_or_else(|| anyhow::anyhow!("Node has no key"))?;
+
+        // Check if the new key already exists in parent
+        if let Some(parent) = self.nodes.get(&parent_id) {
+            if let Value::Object(obj) = &parent.value {
+                if obj.contains_key(&new_key) && old_key != new_key {
+                    return Err(anyhow::anyhow!("Key '{}' already exists", new_key));
+                }
+            }
+        }
+
+        // Get the value from the old key
+        let value = {
+            let parent = self.nodes.get(&parent_id).ok_or_else(|| anyhow::anyhow!("Parent not found"))?;
+            if let Value::Object(obj) = &parent.value {
+                obj.get(&old_key).cloned().ok_or_else(|| anyhow::anyhow!("Old key not found in parent"))?
+            } else {
+                return Err(anyhow::anyhow!("Parent is not an object"));
+            }
+        };
+
+        // Update the node's key
+        if let Some(node) = self.nodes.get_mut(&self.selected_id) {
+            node.key = Some(new_key.clone());
+        }
+
+        // Update parent's value
+        if let Some(parent) = self.nodes.get_mut(&parent_id) {
+            if let Value::Object(obj) = &mut parent.value {
+                obj.remove(&old_key);
+                obj.insert(new_key, value);
+            }
+        }
+
+        self.modified = true;
+        Ok(())
+    }
+
+    pub fn clone_current(&mut self) -> Option<usize> {
+        if self.selected_id == self.root_id {
+            return None; // Can't clone root
+        }
+
+        let node_to_clone = self.nodes.get(&self.selected_id)?;
+        let parent_id = node_to_clone.parent?;
+        let node_value = node_to_clone.value.clone();
+        let node_depth = node_to_clone.depth;
+        let node_key = node_to_clone.key.clone();
+
+        // Get parent info
+        let parent = self.nodes.get(&parent_id)?;
+        let parent_value_type = match &parent.value {
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+            _ => return None,
+        };
+
+        // Create new node
+        let new_id = self.next_id;
+        self.next_id += 1;
+
+        let (new_key, insert_idx) = if parent_value_type == "array" {
+            // For arrays, insert after the current node
+            let current_idx = node_key.as_ref()?.parse::<usize>().ok()?;
+            (Some(current_idx.to_string()), current_idx + 1)
+        } else {
+            // For objects, we need a new unique key
+            let base_key = node_key.as_ref()?.clone();
+            let new_key = format!("{}_copy", base_key);
+            (Some(new_key), parent.children.len())
+        };
+
+        let new_node = JsonNode::new(new_id, new_key.clone(), node_value, node_depth, Some(parent_id));
+        self.nodes.insert(new_id, new_node);
+
+        // Rebuild children for the new node
+        self.rebuild_children(new_id);
+
+        // Insert into parent's children list
+        if let Some(parent) = self.nodes.get_mut(&parent_id) {
+            if insert_idx < parent.children.len() {
+                parent.children.insert(insert_idx, new_id);
+            } else {
+                parent.children.push(new_id);
+            }
+
+            // Update parent's JSON value
+            match &mut parent.value {
+                Value::Array(arr) => {
+                    let node_idx = node_key.as_ref().and_then(|k| k.parse::<usize>().ok())?;
+                    if node_idx < arr.len() {
+                        let cloned_value = arr[node_idx].clone();
+                        if insert_idx <= arr.len() {
+                            arr.insert(insert_idx, cloned_value);
+                        } else {
+                            arr.push(cloned_value);
+                        }
+                    }
+                }
+                Value::Object(obj) => {
+                    if let Some(key) = &new_key {
+                        let cloned_value = if let Some(orig_key) = &node_key {
+                            obj.get(orig_key).cloned().unwrap_or(Value::Null)
+                        } else {
+                            Value::Null
+                        };
+                        obj.insert(key.clone(), cloned_value);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Reindex array children if parent is an array
+        if parent_value_type == "array" {
+            if let Some(parent) = self.nodes.get(&parent_id) {
+                let children_to_update: Vec<(usize, usize)> = parent.children
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(new_idx, &child_id)| {
+                        self.nodes.get(&child_id).and_then(|child| {
+                            child.key.as_ref().and_then(|k| {
+                                k.parse::<usize>().ok().and_then(|old_idx| {
+                                    if old_idx != new_idx {
+                                        Some((child_id, new_idx))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })
+                        })
+                    })
+                    .collect();
+
+                for (child_id, new_idx) in children_to_update {
+                    if let Some(child) = self.nodes.get_mut(&child_id) {
+                        child.key = Some(new_idx.to_string());
+                    }
+                }
+            }
+        }
+
+        self.modified = true;
+        self.rebuild_visible();
+
+        // Select the new cloned node
+        self.selected_id = new_id;
+
+        Some(new_id)
+    }
+
+    pub fn can_add_child(&self) -> bool {
+        if let Some(node) = self.get_selected_node() {
+            matches!(node.value, Value::Array(_) | Value::Object(_))
+        } else {
+            false
+        }
+    }
+
+    pub fn add_child(&mut self, value: Value, key: Option<String>) -> Option<usize> {
+        let parent_id = self.selected_id;
+        let parent = self.nodes.get(&parent_id)?;
+        
+        let parent_is_array = matches!(parent.value, Value::Array(_));
+        let parent_is_object = matches!(parent.value, Value::Object(_));
+        
+        if !parent_is_array && !parent_is_object {
+            return None;
+        }
+
+        let new_id = self.next_id;
+        self.next_id += 1;
+
+        let depth = parent.depth + 1;
+        
+        // Determine the key for the new node
+        let new_key = if parent_is_array {
+            Some(parent.children.len().to_string())
+        } else {
+            key
+        };
+
+        let new_node = JsonNode::new(new_id, new_key.clone(), value.clone(), depth, Some(parent_id));
+        self.nodes.insert(new_id, new_node);
+
+        // Add to parent's children
+        if let Some(parent) = self.nodes.get_mut(&parent_id) {
+            parent.children.push(new_id);
+            
+            // Update parent's JSON value
+            match &mut parent.value {
+                Value::Array(arr) => {
+                    arr.push(value.clone());
+                }
+                Value::Object(obj) => {
+                    if let Some(k) = &new_key {
+                        obj.insert(k.clone(), value.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Rebuild children for the new node
+        self.rebuild_children(new_id);
+
+        self.modified = true;
+        
+        // Make sure parent is expanded so we can see the new child
+        if let Some(parent) = self.nodes.get_mut(&parent_id) {
+            parent.expanded = true;
+        }
+        
+        self.rebuild_visible();
+        
+        // Select the new node
+        self.selected_id = new_id;
+
+        Some(new_id)
     }
 
     pub fn to_json(&self) -> Value {
